@@ -19,8 +19,13 @@ This is research code. It is not upstreamable as is and it has only been tested 
   authentication always fails with 1140 (`NOT_MATCH_NOT_LIVE_FINGER`): the anti-spoof check
   rejects the image. With pure green `0x00FF00` (as stock OxygenOS) it works. Enroll and verify
   must use the same colour.
-- **Timing.** The capture is sent only after the panel is in HBM and the circle is really on
-  screen (`frame_ready` handshake in the panel driver).
+- **Timing.** In our setup the capture is sent only after the circle is really on screen
+  (`frame_ready` handshake in the panel driver, which also switches the panel to HBM).
+- **HBM may not be needed.** In a later test the panel driver was not used at all: no FOD
+  sequence, no HBM, only the normal backlight set to its maximum (1023) with the green circle
+  already on screen. Recognition was 20/20 and a full new enrollment succeeded (24/24 captures,
+  then 3/3 matches). This was indoors only; bright ambient light is still untested, so the
+  panel patch is kept for now.
 - **Template study.** Sending `(1000,12)` after every successful match raised our match rate
   from 13/20 to 20/20.
 - **Memory.** The TEE session needs one contiguous 4 MB block; `bridge/sensor-memory.sh`
