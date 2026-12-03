@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Fingerprints
+Comment=Add or remove the fingerprints that unlock the phone
+Exec=/usr/local/bin/fingerprints-app
+Icon=auth-fingerprint-symbolic
+Categories=Settings;
+StartupNotify=true
+X-Purism-FormFactor=Workstation;Mobile;

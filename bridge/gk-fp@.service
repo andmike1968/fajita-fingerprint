@@ -1,0 +1,12 @@
+[Unit]
+Description=OnePlus 6T Goodix fingerprint bridge: one request
+Requires=gk-chain.service
+After=gk-chain.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/gk-chain/gk-fp-handler.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+TimeoutStopSec=15

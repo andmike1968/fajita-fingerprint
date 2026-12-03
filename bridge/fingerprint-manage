@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+# fingerprint-manage — OnePlus 6T fingerprints (Goodix sensor templates + fprintd unlock prints).
+#   sudo fingerprint-manage list
+#   sudo fingerprint-manage add <finger> [user]      (fingerprint PIN + about 20 touches)
+#   sudo fingerprint-manage remove <finger> [user]
+# finger: left-thumb, left-index, ..., right-thumb, right-index, ... (fprintd names)
+import os, re, struct, subprocess, sys
+FINGERS = ['left-thumb','left-index-finger','left-middle-finger','left-ring-finger','left-little-finger',
+           'right-thumb','right-index-finger','right-middle-finger','right-ring-finger','right-little-finger']
+ALIAS = {d.replace('-finger',''): d for d in FINGERS}
+STORE = '/var/lib/fprint/{}/fajita/oneplus-fajita-goodix'
+REMOVE = '/opt/gk-chain/remove-finger.sh'
+def leave(t, c=1): print(t); sys.exit(c)
+def finger(n):
+    n = ALIAS.get(n, n)
+    if n not in FINGERS: leave('Unknown finger. Valid: ' + ', '.join(ALIAS))
+    return n
+def sensor():
+    r = subprocess.run([REMOVE], capture_output=True, text=True)
+    m = re.search(r'LIST_BEFORE 0 count=(\d+) fid:([ \d]*)', r.stdout)
+    if not m: leave('Sensor not readable:\n' + r.stdout + r.stderr)
+    return [int(x) for x in m.group(2).split()]
+def linked(fids):
+    """(user, finger, sensor fid or None) for every fprintd print of this device."""
+    out = []
+    if not os.path.isdir('/var/lib/fprint'): return out
+    for u in sorted(os.listdir('/var/lib/fprint')):
+        d = STORE.format(u)
+        if not os.path.isdir(d): continue
+        for f in sorted(os.listdir(d), key=lambda x: int(x) if x.isdigit() else 99):
+            if not f.isdigit() or not 1 <= int(f) <= 10: continue
+            b = open(os.path.join(d, f), 'rb').read()
+            fid = next((x for x in fids if struct.pack('<I', x) in b), None)
+            out.append((u, FINGERS[int(f)-1], fid))
+    return out
+def user(a): return a[0] if a else os.environ.get('SUDO_USER') or leave('Give the user name.')
+if os.geteuid() != 0: leave('Run it with sudo.')
+if len(sys.argv) < 2 or sys.argv[1] not in ('list','add','remove'):
+    leave('Usage: sudo fingerprint-manage list | add <finger> [user] | remove <finger> [user]')
+op = sys.argv[1]
+fids = sensor(); links = linked(fids)
+if op == 'list':
+    print(f'Templates in the sensor: {len(fids)}')
+    used = set()
+    for u, d, f in links:
+        print(f'  {u:10} {d:20} ' + (f'template {f}' if f else 'NOT IN THE SENSOR')); used.add(f)
+    for f in fids:
+        if f not in used: print(f'  (none)     {"not linked":20} template {f}')
+    sys.exit(0)
+if len(sys.argv) < 3: leave(f'Usage: sudo fingerprint-manage {op} <finger> [user]')
+d = finger(sys.argv[2]); u = user(sys.argv[3:])
+existing = [c for c in links if c[0] == u and c[1] == d]
+if op == 'remove':
+    if not existing: leave(f'{u} has no {d} linked.')
+    f = existing[0][2]
+    if f:
+        r = subprocess.run([REMOVE, str(f)], capture_output=True, text=True)
+        if 'RESULT REMOVED' not in r.stdout: leave('Removal from the sensor FAILED:\n' + r.stdout)
+        print(f'Removed from the sensor: template {f}')
+    subprocess.run(['fprintd-delete', u, '-f', d], capture_output=True)
+    rest = [c for c in linked(sensor()) if c[0] == u and c[1] == d]
+    leave(f'DONE: {d} of {u} removed.' if not rest else 'WARNING: link still present.', 0 if not rest else 1)
+# add
+if existing: leave(f'{u} already has {d}: first "sudo fingerprint-manage remove {d} {u}".')
+print(f'Enrolling {d} for {u}. You will be asked for the fingerprint PIN, then touch the circle at each prompt.')
+LOG = '/var/lib/gk-chain/enroll-finger.log'
+try: os.unlink(LOG)
+except FileNotFoundError: pass
+rr = subprocess.run(['/opt/gk-chain/enroll-finger.sh']).returncode
+log = open(LOG).read() if os.path.exists(LOG) else ''
+if rr != 0: log = ''
+m = re.search(r'SAVE 0 gid=\d+ fid=(\d+)', log)
+if 'ENROLL_SAVED' not in log or not m: leave('Enrollment not completed: unlock left unchanged.')
+fid = int(m.group(1))
+# The bridge hands this fid to fprintd's next enroll request (touch-free linking).
+with open('/run/gk-fp-link', 'w') as h: os.fchmod(h.fileno(), 0o600); h.write(str(fid))
+print('Linking to unlock (no touch needed)...')
+r = subprocess.run(['fprintd-enroll', '-f', d, u], capture_output=True, text=True, timeout=60)
+try: os.unlink('/run/gk-fp-link')
+except FileNotFoundError: pass
+if any(c == (u, d, fid) for c in linked(sensor())):
+    leave(f'DONE: {d} of {u} enrolled (template {fid}) and linked to unlock.', 0)
+print('Linking FAILED:\n' + r.stdout + r.stderr)
+subprocess.run(['fprintd-delete', u, '-f', d], capture_output=True)
+r = subprocess.run([REMOVE, str(fid)], capture_output=True, text=True)
+leave('Rolled back: template removed from the sensor too.' if 'RESULT REMOVED' in r.stdout
+      else f'WARNING: template {fid} left in the sensor.')

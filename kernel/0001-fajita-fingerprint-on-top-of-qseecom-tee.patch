@@ -1,0 +1,436 @@
+--- a/drivers/tee/qseecom/core.c
++++ b/drivers/tee/qseecom/core.c
+@@ -859,6 +859,7 @@
+ 		};
+ 		struct qcom_tzmem_pool *bp;
+ 		size_t need, off;
++		bool read_inplace = false;
+ 		void *b;
+ 		unsigned int k;
+ 
+@@ -924,7 +925,22 @@
+ 			}
+ 
+ 			memcpy(b + off, pv, plen);
++                /* Isolated RAM version-only comparison. Keep all existing checks.
++                 * Use exact aliases only. For the return expose only protocol status,
++                 * never internal request fields or addresses. */
++                if (req == rsp && req_size == 64 && rsp_size == 64 &&
++                    arg->num_params == 4 && poff == 0 && pw == 4 && plen == 16384 &&
++                    get_unaligned_le32(b + 4) == 40 && get_unaligned_le32(pv + 4) == 1002 &&
++                    get_unaligned_le32(pv + 8) == 3)
++                    read_inplace = true;
++
+ 			pp = qcom_tzmem_to_phys(b + off);
++                if (pp && (plen == 632 || plen == 16384)) {
++                    bool in = pp >= 0x8ab00000ULL && pp < 0x8bf00000ULL && plen <= 0x8bf00000ULL - pp;
++                    bool out = pp >= 0x8bf00000ULL || (pp < 0x8ab00000ULL && plen <= 0x8ab00000ULL - pp);
++                    dev_info(ctxdata->qtee->dev,"GF_REGION_%zu=%s\n",plen,in?"IN":out?"OUT":"PARTIAL");
++                }
++
+ 			if (!pp) {
+ 				ret = -EINVAL;
+ 				goto out_free;
+@@ -949,10 +965,21 @@
+ 			off += plen;
+ 		}
+ 
+-		ret = qcom_scm_qseecom_app_send(app_id, b, req_size,
+-						b + req_size, rsp_size);
++        if (read_inplace) {
++                extern int gf_optical_once(u32, u32);
++                u32 gen = 0, held = qseecom_tee_app_get(ctxdata->qtee, "gfp9508", &gen);
++                ret = -EINVAL;
++                if (held && held == app_id && gen && gen == app_gen && ((u8 *)b)[PAGE_SIZE+32] == 2)
++                        ret = gf_optical_once(held, get_unaligned_le32(b + 8));
++                if (held) qseecom_tee_app_put(ctxdata->qtee, held, gen);
++                /* Do not return the secure payload or a patched address. */
++                memset(b, 0, bc.initial_size);
++        } else
++                ret = qcom_scm_qseecom_app_send(app_id, b, req_size, b + req_size, rsp_size);
+ 		if (!ret) {
+-			memcpy(rsp, b + req_size, rsp_size);
++            if (read_inplace) {
++                memset(rsp,0,rsp_size); memcpy(rsp+28,b+28,4);
++            } else memcpy(rsp, b + req_size, rsp_size);
+ 
+ 			off = PAGE_ALIGN(req_size + rsp_size);
+ 			for (k = 2; k < arg->num_params; k += 2) {
+--- a/drivers/firmware/qcom/qcom_scm.c
++++ b/drivers/firmware/qcom/qcom_scm.c
+@@ -2294,8 +2294,14 @@
+ 
+ 	mutex_lock(&qcom_scm_qseecom_call_lock);
+ 	status = __qcom_scm_qseecom_call(desc, res);
+-	if (!status)
++	if (status) {
++		if (desc->owner == QSEECOM_TZ_OWNER_TZ_APPS && desc->cmd == QSEECOM_TZ_CMD_APP_SEND)
++			dev_info(__scm->dev, "GF_SEND_STAGE=initial rc=%d\n", status);
++	} else {
+ 		status = qcom_scm_qseecom_service_listeners(res);
++		if (status && desc->owner == QSEECOM_TZ_OWNER_TZ_APPS && desc->cmd == QSEECOM_TZ_CMD_APP_SEND)
++			dev_info(__scm->dev, "GF_SEND_STAGE=continuation rc=%d\n", status);
++	}
+ 	mutex_unlock(&qcom_scm_qseecom_call_lock);
+ 
+ 	dev_dbg(__scm->dev, "%s: owner=%x, svc=%x, cmd=%x, result=%lld, type=%llx, data=%llx\n",
+@@ -2762,6 +2768,20 @@
+ 		return 0;
+ 
+ 	dev_info(scm->dev, "qseecom: found qseecom with version 0x%x\n", version);
++	/* Diagnostic RAM image: read the same capability as the OnePlus probe.
++	 * A single scalar input; no application, descriptor or shared buffer. */
++	if (of_machine_is_compatible("oneplus,fajita")) {
++		struct qcom_scm_desc info = {
++			.owner = QSEECOM_TZ_OWNER_SIP, .svc = QSEECOM_TZ_SVC_INFO,
++			.cmd = QSEECOM_TZ_CMD_INFO_VERSION,
++			.arginfo = QCOM_SCM_ARGS(1, QCOM_SCM_VAL), .args = { 15 },
++		};
++		struct qcom_scm_res answer = {};
++		int rc = qcom_scm_call(scm->dev, &info, &answer);
++
++		dev_info(scm->dev, "GF_FEATURE_QUERY=%s\n", rc ? "ERROR" :
++			 (answer.result[0] >= (1U << 22) ? "SUPPORTED" : "UNSUPPORTED"));
++	}
+ 
+ 	/*
+ 	 * QSEE older than TZ.BF.4.0 takes the address of an application image
+@@ -3344,3 +3364,67 @@
+ 
+ MODULE_DESCRIPTION("Qualcomm Technologies, Inc. SCM driver");
+ MODULE_LICENSE("GPL v2");
++
++/* Diagnostic-only include for qcom_scm.c. Caller owns an open, initialized
++ * gfp9508 session for the entire call. No userspace buffers or app IDs. */
++/* Capture mode, as Sensor::captureImage in the stock HAL: 1 = enrollment, 2 = authentication. */
++static unsigned int gf_capture_mode = 2;
++static int gf_capture_mode_set(const char *v, const struct kernel_param *kp)
++{ unsigned int m; int r = kstrtouint(v, 0, &m); if (r) return r; if (m != 1 && m != 2) return -EINVAL; gf_capture_mode = m; return 0; }
++static const struct kernel_param_ops gf_capture_mode_ops = { .set = gf_capture_mode_set, .get = param_get_uint };
++module_param_cb(gf_capture_mode, &gf_capture_mode_ops, &gf_capture_mode, 0644);
++int gf_optical_once(u32 active_id, u32 previous);
++int gf_optical_once(u32 active_id, u32 previous)
++{
++ /* PERSISTENT capture buffer: the Goodix TA re-reads the image here during analysis (1001/1),
++  * so it must not be freed after the capture. Allocated on first capture, never freed; one capture at a time. */
++ static struct qcom_tzmem_pool *pool; static u8 *mem; static phys_addr_t base; static DEFINE_MUTEX(gf_capture_lock);
++ u32 id; int ret, i;
++ if (!of_machine_is_compatible("oneplus,fajita") || PAGE_SIZE != 4096) return -ENODEV;
++ id = active_id;
++ if (!id || !previous) return -EINVAL;
++ mutex_lock(&gf_capture_lock);
++ if (!mem) {
++  struct qcom_tzmem_pool_config cfg = { .initial_size = 8 * PAGE_SIZE,
++   .max_size = 8 * PAGE_SIZE, .policy = QCOM_TZMEM_POLICY_STATIC };
++  struct qcom_tzmem_pool *p = qcom_tzmem_pool_new(&cfg); u8 *m; phys_addr_t b;
++  if (IS_ERR(p)) { ret = PTR_ERR(p); goto unlock; }
++  m = qcom_tzmem_alloc(p, 6 * PAGE_SIZE, GFP_KERNEL);
++  if (!m) { qcom_tzmem_pool_free(p); ret = -ENOMEM; goto unlock; }
++  b = qcom_tzmem_to_phys(m); ret = -ERANGE;
++  if (!b || !IS_ALIGNED(b,PAGE_SIZE) || b >= (1ULL << 32) - 6 * PAGE_SIZE) goto bad;
++  for (i = 0; i < 6; ++i)
++   if (qcom_tzmem_to_phys(m + (i+1)*PAGE_SIZE-1) != b + (i+1)*PAGE_SIZE-1) goto bad;
++  pool = p; mem = m; base = b;
++  pr_info("GF_OPTICAL_AREA persistent buffer allocated\n");
++  goto ready;
++bad:
++  qcom_tzmem_free(m); qcom_tzmem_pool_free(p); goto unlock;
++ }
++ready:
++ {
++  __le32 *hdr = (void *)mem, *table = (void *)(mem + 5*PAGE_SIZE);
++  u8 *payload = mem + PAGE_SIZE;
++  struct qcom_scm_qseecom_resp res = {};
++  memset(mem, 0, 6*PAGE_SIZE);
++  hdr[0] = cpu_to_le32(base + PAGE_SIZE); hdr[1] = cpu_to_le32(40); hdr[2] = cpu_to_le32(previous);
++  payload[4] = 0xea; payload[5] = 3; payload[8] = 3; payload[32] = (u8)READ_ONCE(gf_capture_mode);
++  table[0] = cpu_to_le32(BIT(31)); table[1] = cpu_to_le32(16384);
++  dma_wmb();
++  {
++   struct qcom_scm_desc d = { .owner = QSEECOM_TZ_OWNER_TZ_APPS, .svc = QSEECOM_TZ_SVC_APP_ID_PLACEHOLDER,
++    .cmd = 6, .arginfo = QCOM_SCM_ARGS(7,QCOM_SCM_VAL,QCOM_SCM_RW,QCOM_SCM_VAL,QCOM_SCM_RW,QCOM_SCM_VAL,QCOM_SCM_RW,QCOM_SCM_VAL),
++    .args = {id,base,64,base,64,base+5*PAGE_SIZE,32} };
++   ret = qcom_scm_qseecom_call(&d,&res);
++   if (!ret && res.result != QSEECOM_RESULT_SUCCESS) ret = -EIO;
++  }
++  dma_rmb();
++  if (!ret && (hdr[7] || memchr_inv(payload+12,0,4))) ret = -EBADMSG;
++  pr_info("GF_OPTICAL_MODE=%u GF_OPTICAL_LIST_RC=%d scm_result=%llu hdr_err=0x%x gf_code=0x%x\n", payload[32], ret, (unsigned long long)res.result, le32_to_cpu(hdr[7]), le32_to_cpu(((__le32 *)payload)[3]));
++ }
++unlock:
++ mutex_unlock(&gf_capture_lock);
++ return ret;
++}
++
++EXPORT_SYMBOL_GPL(gf_optical_once);
+--- a/drivers/firmware/qcom/qcom_scm-smc.c
++++ b/drivers/firmware/qcom/qcom_scm-smc.c
+@@ -210,6 +210,13 @@
+ 		res->result[2] = smc_res.a3;
+ 	}
+ 
++	/* Diagnostic RAM kernel only. Report the error class, never arguments. */
++	if (dev && !atomic && desc->owner == 48 && !desc->svc && desc->cmd == 1 && smc_res.a0) {
++		int raw = (int)smc_res.a0;
++
++		dev_info(dev, "GF_SEND_CLASS=%s\n", raw == QCOM_SCM_EINVAL_ADDR ? "ADDRESS" :
++			 raw == QCOM_SCM_EINVAL_ARG ? "ARGUMENT" : "OTHER");
++	}
+ 	return (long)smc_res.a0 ? qcom_scm_remap_error(smc_res.a0) : 0;
+ 
+ }
+--- a/drivers/gpu/drm/panel/panel-samsung-s6e3fc2x01.c
++++ b/drivers/gpu/drm/panel/panel-samsung-s6e3fc2x01.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/delay.h>
++#include <linux/completion.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -299,6 +300,86 @@
+ 					      &s6e3fc2x01_panel_bl_ops, &props);
+ }
+ 
++/* Offline candidate only. No runtime entry point. Caller must serialize DSI,
++ * guarantee an enabled AMS641RW and bound duration before integration. */
++static DECLARE_COMPLETION(fod_flip);
++static DECLARE_COMPLETION(fod_finished);
++static bool fod_hold;
++static atomic_t fod_window=ATOMIC_INIT(0);
++static int __maybe_unused fod_ams641rw_transaction(struct backlight_device *bl,
++                          struct completion *window_done)
++{
++ struct mipi_dsi_device *dsi = bl_get_data(bl);
++ struct mipi_dsi_multi_context tx = { .dsi = dsi };
++ unsigned long flags = dsi->mode_flags;
++ int rc, off_rc, bl_rc;
++ if (!window_done || backlight_is_blank(bl)) return -EINVAL;
++ dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
++ mipi_dsi_dcs_write_seq_multi(&tx, 0xf0, 0x5a, 0x5a);
++	mipi_dsi_dcs_write_seq_multi(&tx, 0xb0, 0x8);
++	mipi_dsi_dcs_write_seq_multi(&tx, 0xb7, 0x12);
++	mipi_dsi_dcs_write_seq_multi(&tx, 0xf0, 0xa5, 0xa5);
++	mipi_dsi_dcs_write_seq_multi(&tx, 0xf0, 0x5a, 0x5a);
++	mipi_dsi_dcs_write_seq_multi(&tx, 0xb7, 0x0, 0x1, 0x5b);
++	mipi_dsi_dcs_write_seq_multi(&tx, 0xf0, 0xa5, 0xa5);
++	mipi_dsi_msleep(&tx, 34);
++	mipi_dsi_dcs_write_seq_multi(&tx, 0x53, 0xe0);
++	mipi_dsi_dcs_write_seq_multi(&tx, 0x51, 0x3, 0xff);
++	mipi_dsi_msleep(&tx, 14);
++	mipi_dsi_dcs_write_seq_multi(&tx, 0xf0, 0x5a, 0x5a);
++	mipi_dsi_dcs_write_seq_multi(&tx, 0xb7, 0x0, 0x1, 0x53);
++	mipi_dsi_dcs_write_seq_multi(&tx, 0xf0, 0xa5, 0xa5);
++ rc = tx.accum_err;
++ /* Experimental wait bound, not a validated optical exposure time. */
++ if (!rc) {
++  long left; atomic_set(&fod_window,1);
++  left = wait_for_completion_interruptible_timeout(window_done,
++                        msecs_to_jiffies(1000)); /* enrollment captures can take up to ~700 ms */
++  /* Same overall wait budget; READY does not end illumination in capture mode. */
++  if (left > 0 && READ_ONCE(fod_hold))
++   left = wait_for_completion_interruptible_timeout(&fod_finished, left);
++  atomic_set(&fod_window,0);
++  if (left <= 0) rc = left ? (int)left : -ETIMEDOUT;
++ }
++ /* A failed vendor sequence may leave the level-2 key open. */
++ if (tx.accum_err) {
++  tx.accum_err = 0;
++  s6e3fc2x01_test_key_off_lvl2(&tx);
++ }
++ tx.accum_err = 0;
++ mipi_dsi_dcs_write_seq_multi(&tx, 0x53, 0x20);
++ off_rc = tx.accum_err;
++ bl_rc = mipi_dsi_dcs_set_display_brightness_large(dsi, backlight_get_brightness(bl));
++ dsi->mode_flags = flags;
++ dev_info(&dsi->dev, "VISUAL_CLEANUP off=%d brightness=%d\n", off_rc, bl_rc);
++ return off_rc ? off_rc : (bl_rc < 0 ? bl_rc : rc);
++}
++
++/* Isolated RAM build only. One root-only attempt; no sensor/TEE access. */
++static atomic_t visual_done = ATOMIC_INIT(0);
++static ssize_t visual_once_store(struct device *dev, struct device_attribute *attr,
++                                 const char *buf, size_t count)
++{
++ struct samsung_s6e3fc2x01 *ctx = dev_get_drvdata(dev);
++
++ int rc;
++ if (!ctx || (!sysfs_streq(buf, "once") && !sysfs_streq(buf, "capture-window"))) return -EINVAL;
++ if (!ctx->panel.enabled || backlight_is_blank(ctx->panel.backlight)) return -EAGAIN;
++ /* Repeatable illumination (enrollment): one window at a time. */
++ if (atomic_cmpxchg(&visual_done, 0, 1)) return -EBUSY;
++ WRITE_ONCE(fod_hold,sysfs_streq(buf,"capture-window"));
++ dev_info(dev, "VISUAL_ONCE_BEGIN\n");
++ rc = fod_ams641rw_transaction(ctx->panel.backlight, &fod_flip);
++ dev_info(dev, "VISUAL_ONCE_END result=%d\n", rc);
++ atomic_set(&visual_done, 0);
++ return rc < 0 ? rc : count;
++}
++static ssize_t frame_ready_show(struct device *d, struct device_attribute *a,char *buf){return sysfs_emit(buf,"%d\n",atomic_read(&fod_window));}
++static ssize_t frame_ready_store(struct device *d,struct device_attribute *a,const char *buf,size_t n){if(sysfs_streq(buf,"finish")){if(!READ_ONCE(fod_hold)||atomic_cmpxchg(&fod_window,2,3)!=2)return -EAGAIN;complete(&fod_finished);return n;}if(!sysfs_streq(buf,"circle"))return -EINVAL;if(atomic_cmpxchg(&fod_window,1,2)!=1)return -EAGAIN;complete(&fod_flip);return n;}
++static DEVICE_ATTR_RW(frame_ready);
++static DEVICE_ATTR_WO(visual_once);
++static struct attribute *visual_attrs[] = { &dev_attr_visual_once.attr, &dev_attr_frame_ready.attr, NULL };
++ATTRIBUTE_GROUPS(visual);
+ static int s6e3fc2x01_probe(struct mipi_dsi_device *dsi)
+ {
+ 	struct device *dev = &dsi->dev;
+@@ -375,6 +456,7 @@
+ 	.remove = s6e3fc2x01_remove,
+ 	.driver = {
+ 		.name = "panel-samsung-s6e3fc2x01",
++		.dev_groups = visual_groups,
+ 		.of_match_table = s6e3fc2x01_of_match,
+ 	},
+ };
+--- a/drivers/rpmsg/qcom_glink_native.c
++++ b/drivers/rpmsg/qcom_glink_native.c
+@@ -993,6 +993,9 @@
+ 	if (!left_size) {
+ 		spin_lock(&channel->recv_lock);
+ 		if (channel->ept.cb) {
++			/* Only a live endpoint owns a device to wake. */
++			if (channel->ept.rpdev)
++				pm_wakeup_hard_event(&channel->ept.rpdev->dev);
+ 			channel->ept.cb(channel->ept.rpdev,
+ 					intent->data,
+ 					intent->offset,
+@@ -1005,9 +1008,6 @@
+ 		channel->buf = NULL;
+ 
+ 		qcom_glink_rx_done(glink, channel, intent);
+-
+-		pm_wakeup_ws_event(channel->ept.rpdev->dev.power.wakeup, 0,
+-				   true);
+ 	}
+ 
+ advance_rx:
+@@ -1352,10 +1352,12 @@
+ 	}
+ 
+ 	ept = &channel->ept;
++	spin_lock_irqsave(&channel->recv_lock, flags);
+ 	ept->rpdev = rpdev;
+ 	ept->cb = cb;
+ 	ept->priv = priv;
+ 	ept->ops = &glink_endpoint_ops;
++	spin_unlock_irqrestore(&channel->recv_lock, flags);
+ 
+ 	return ept;
+ }
+@@ -1419,6 +1421,7 @@
+ 
+ 	spin_lock_irqsave(&channel->recv_lock, flags);
+ 	channel->ept.cb = NULL;
++	channel->ept.rpdev = NULL;
+ 	spin_unlock_irqrestore(&channel->recv_lock, flags);
+ 
+ 	/* Decouple the potential rpdev from the channel */
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/sdm845-oneplus-fajita-electric.dts
+@@ -0,0 +1,104 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * SDM845 OnePlus 6T (fajita) device tree.
++ *
++ * Copyright (c) 2020, The Linux Foundation. All rights reserved.
++ */
++
++#include "sdm845-oneplus-common.dtsi"
++
++/ {
++	model = "OnePlus 6T";
++	compatible = "oneplus,fajita", "qcom,sdm845";
++	qcom,board-id = <8 0 18801 41>;
++
++	battery: battery {
++		compatible = "simple-battery";
++
++		charge-full-design-microamp-hours = <3700000>;
++		voltage-min-design-microvolt = <3400000>;
++		voltage-max-design-microvolt = <4400000>;
++
++		/*
++		 * Typical designs have multiple charger ICs which can handle more
++		 * current but the OnePlus 6/T do not, hence the lower limit. This
++		 * does not apply when using the Dash Charger, however this is not
++		 * yet supported.
++		 */
++		constant-charge-current-max-microamp = <1800000>;
++	};
++
++	main_cam_ois: main-cam-ois-regulator {
++		compatible = "regulator-fixed";
++		regulator-name = "main_cam_ois";
++
++		regulator-min-microvolt = <2850000>;
++		regulator-max-microvolt = <2850000>;
++		regulator-enable-ramp-delay = <100>;
++
++		gpio = <&tlmm 40 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++
++		vin-supply = <&vreg_l21a_2p95>;
++	};
++};
++
++&display_panel {
++	status = "okay";
++
++	compatible = "samsung,s6e3fc2x01-ams641rw", "samsung,s6e3fc2x01";
++};
++
++&framebuffer {
++	height = <2340>;
++};
++
++&i2c4 {
++	clock-frequency = <400000>;
++
++	status = "okay";
++
++	tfa9894_codec: tfa9894@34 {
++		#sound-dai-cells = <1>;
++		compatible = "nxp,tfa9894";
++		reg = <0x34>;
++		reset-gpio = <&tlmm 69 GPIO_ACTIVE_HIGH>;
++	};
++
++};
++
++&bq27441_fg {
++	monitored-battery = <&battery>;
++};
++
++&sound {
++	model = "OnePlus 6T";
++	audio-routing = "RX_BIAS", "MCLK",
++			"AMIC1", "MIC BIAS3",
++			"AMIC2", "MIC BIAS2",
++			"AMIC3", "MIC BIAS4",
++			"AMIC4", "MIC BIAS1",
++			"AMIC5", "MIC BIAS3";
++};
++
++&pmi8998_charger {
++	monitored-battery = <&battery>;
++};
++
++&speaker_playback_dai {
++	codec {
++		sound-dai = <&tfa9894_codec 0>;
++	};
++};
++
++&rmi4_f12 {
++	touchscreen-y-mm = <148>;
++};
++
++&wcd9340 {
++	qcom,micbias1-microvolt = <2700000>;
++	qcom,micbias2-microvolt = <2700000>;
++	qcom,micbias3-microvolt = <2700000>;
++	qcom,micbias4-microvolt = <2700000>;
++};
++/ { gf-electric { compatible = "test,fajita-gf-electric"; reset-gpios = <&tlmm 35 0>; enable-gpios = <&tlmm 80 0>; signal-gpios = <&tlmm 121 0>; vdd-supply = <&vreg_l22a_3p3>; }; };

@@ -1,0 +1,17 @@
+[Unit]
+Description=Experimental OnePlus 6T Gatekeeper chain (real ssd partition)
+After=local-fs.target systemd-modules-load.service
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+Type=simple
+PrivateMounts=yes
+ExecStart=/opt/gk-chain/start.sh
+ExecStartPost=-/opt/gk-chain/km-accordo.sh
+TimeoutStartSec=180
+Restart=on-failure
+RestartSec=20
+
+[Install]
+WantedBy=multi-user.target

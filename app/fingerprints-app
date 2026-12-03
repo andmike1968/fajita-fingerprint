@@ -1,0 +1,346 @@
+#!/usr/bin/python3
+# Fingerprints — Phosh app to add and remove OnePlus 6T fingerprints.
+# Operations go through pkexec + /usr/local/libexec/fingerprints-helper (which runs fingerprint-manage).
+import os, pwd, re, sys
+import gi
+gi.require_version('Gtk', '4.0'); gi.require_version('Adw', '1')
+from gi.repository import Adw, Gio, GLib, Gtk
+
+HELPER = '/usr/local/libexec/fingerprints-helper'
+UTENTE = pwd.getpwuid(os.getuid()).pw_name
+NAMES = {'left-thumb': 'Left thumb', 'left-index-finger': 'Left index', 'left-middle-finger': 'Left middle',
+         'left-ring-finger': 'Left ring', 'left-little-finger': 'Left little',
+         'right-thumb': 'Right thumb', 'right-index-finger': 'Right index', 'right-middle-finger': 'Right middle',
+         'right-ring-finger': 'Right ring', 'right-little-finger': 'Right little'}
+FINGERS = list(NAMES)
+
+
+class Finestra(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title='Fingerprints', default_width=360, default_height=700)
+        self.proc = None; self.pin = None; self.registrate = []; self.gruppo = None; self.ha_pin = None; self.modo_pin = 'create'
+        self.connect('close-request', lambda *_: self.chiudi_stdin() or False)
+        tv = Adw.ToolbarView(); tv.add_top_bar(Adw.HeaderBar())
+        self.toast = Adw.ToastOverlay(); tv.set_content(self.toast)
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+        self.toast.set_child(self.stack); self.set_content(tv)
+
+        # --- list ---
+        self.pag_lista = Adw.PreferencesPage()
+        g = Adw.PreferencesGroup()
+        bx = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, halign=Gtk.Align.CENTER)
+        self.btn_aggiungi = Gtk.Button(label='Add a fingerprint', css_classes=['pill', 'suggested-action'], sensitive=False)
+        self.btn_aggiungi.connect('clicked', lambda *_: self.mostra_scelta())
+        self.btn_pin = Gtk.Button(label='Fingerprint PIN', css_classes=['pill'])
+        self.btn_pin.connect('clicked', lambda *_: self.mostra_pin('change' if self.ha_pin else 'create'))
+        bx.append(self.btn_aggiungi); bx.append(self.btn_pin)
+        g.add(bx); self.pag_lista.add(g)
+        self.stack.add_named(self.pag_lista, 'lista')
+
+        # --- finger choice + PIN ---
+        pag = Adw.PreferencesPage()
+        g = Adw.PreferencesGroup(title='New fingerprint',
+                                 description='The fingerprint PIN authorizes the sensor to enroll a finger. '
+                                             'It is checked only once.')
+        self.combo = Adw.ComboRow(title='Finger')
+        self.pin_row = Adw.PasswordEntryRow(title='Fingerprint PIN', input_purpose=Gtk.InputPurpose.PIN)
+        self.pin_row.connect('changed', lambda *_: self.controlla_pin())
+        self.pin_row.connect('entry-activated', lambda *_: self.btn_inizia.get_sensitive() and self.inizia())
+        g.add(self.combo); g.add(self.pin_row); pag.add(g)
+        g = Adw.PreferencesGroup()
+        box = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER)
+        b = Gtk.Button(label='Cancel', css_classes=['pill']); b.connect('clicked', lambda *_: self.mostra_lista())
+        self.btn_inizia = Gtk.Button(label='Start', css_classes=['pill', 'suggested-action'], sensitive=False)
+        self.btn_inizia.connect('clicked', lambda *_: self.inizia())
+        box.append(b); box.append(self.btn_inizia); g.add(box); pag.add(g)
+        self.stack.add_named(pag, 'scelta')
+
+        # --- progress ---
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, valign=Gtk.Align.START,
+                      margin_top=36, margin_start=24, margin_end=24)
+        box.append(Gtk.Image(icon_name='auth-fingerprint-symbolic', pixel_size=72))
+        self.lbl_titolo = Gtk.Label(css_classes=['title-2'], wrap=True, justify=Gtk.Justification.CENTER)
+        self.lbl_dettaglio = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER)
+        self.barra = Gtk.ProgressBar(show_text=True)
+        self.btn_avanz = Gtk.Button(halign=Gtk.Align.CENTER, css_classes=['pill'])
+        self.btn_avanz.connect('clicked', lambda *_: self.premi_avanz())
+        for w in (self.lbl_titolo, self.lbl_dettaglio, self.barra, self.btn_avanz): box.append(w)
+        self.stack.add_named(box, 'avanz')
+        # --- create / change PIN ---
+        pag = Adw.PreferencesPage()
+        self.g_pin = Adw.PreferencesGroup()
+        self.pin_vecchio = Adw.PasswordEntryRow(title='Current PIN', input_purpose=Gtk.InputPurpose.PIN)
+        self.pin_nuovo = Adw.PasswordEntryRow(title='New PIN', input_purpose=Gtk.InputPurpose.PIN)
+        self.pin_ripeti = Adw.PasswordEntryRow(title='Repeat the new PIN', input_purpose=Gtk.InputPurpose.PIN)
+        for r in (self.pin_vecchio, self.pin_nuovo, self.pin_ripeti):
+            r.connect('changed', lambda *_: self.valida_form_pin()); self.g_pin.add(r)
+        self.pin_ripeti.connect('entry-activated', lambda *_: self.btn_pin_ok.get_sensitive() and self.conferma_pin())
+        pag.add(self.g_pin)
+        g = Adw.PreferencesGroup()
+        box = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER)
+        b = Gtk.Button(label='Cancel', css_classes=['pill']); b.connect('clicked', lambda *_: self.mostra_lista())
+        self.btn_pin_ok = Gtk.Button(label='Save', css_classes=['pill', 'suggested-action'], sensitive=False)
+        self.btn_pin_ok.connect('clicked', lambda *_: self.conferma_pin())
+        box.append(b); box.append(self.btn_pin_ok); g.add(box); pag.add(g)
+        self.stack.add_named(pag, 'pin')
+        self.aggiorna_elenco(); self.controlla_esiste()
+
+    # ---------- PIN ----------
+    def controlla_esiste(self):
+        try:
+            p = Gio.Subprocess.new(['pkexec', HELPER, 'pin-exists'], Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE)
+        except GLib.Error:
+            return
+        def fatto(p, res):
+            try: _, out, _ = p.communicate_utf8_finish(res)
+            except GLib.Error: out = ''
+            self.ha_pin = 'PIN_PRESENT' in (out or '')
+            self.btn_pin.set_label('Change the fingerprint PIN' if self.ha_pin else 'Create the fingerprint PIN')
+            self.btn_aggiungi.set_sensitive(self.ha_pin and len(self.registrate) < len(FINGERS))
+            if 'PIN_MISSING' in (out or '') and self.stack.get_visible_child_name() == 'lista':
+                self.mostra_pin('create')
+        p.communicate_utf8_async(None, None, fatto)
+
+    def mostra_pin(self, modo):
+        self.modo_pin = modo
+        for r in (self.pin_vecchio, self.pin_nuovo, self.pin_ripeti): r.set_text('')
+        self.pin_vecchio.set_visible(modo == 'change')
+        self.g_pin.set_title('Change the fingerprint PIN' if modo == 'change' else 'Create the fingerprint PIN')
+        self.g_pin.set_description('The PIN is needed to add or remove fingerprints. 4 to 16 digits.'
+                                   + ('' if modo == 'change' else ' Create it before enrolling a finger.'))
+        self.btn_pin_ok.set_sensitive(False)
+        self.stack.set_visible_child_name('pin')
+        (self.pin_vecchio if modo == 'change' else self.pin_nuovo).grab_focus()
+
+    def valida_form_pin(self):
+        ok = lambda t: t.isdigit() and 4 <= len(t) <= 16
+        n, r, v = self.pin_nuovo.get_text(), self.pin_ripeti.get_text(), self.pin_vecchio.get_text()
+        self.btn_pin_ok.set_sensitive(ok(n) and n == r and (self.modo_pin != 'change' or ok(v)))
+
+    def conferma_pin(self):
+        righe = ([self.pin_vecchio.get_text()] if self.modo_pin == 'change' else []) + [self.pin_nuovo.get_text(), self.pin_ripeti.get_text()]
+        for r in (self.pin_vecchio, self.pin_nuovo, self.pin_ripeti): r.set_text('')
+        self.esito = None; self.modo = 'pin-' + self.modo_pin
+        self.stato('Saving the PIN…', '', None)
+        def riga(l):
+            if l.startswith(('PIN_CREATED', 'PIN_CHANGED')): self.esito = 'ok'
+            elif l.startswith('PIN_REJECTED'): self.esito = 'The current PIN is wrong: nothing changed.'
+            elif l.startswith('PIN_MISMATCH'): self.esito = 'The two new PINs do not match.'
+            elif l.startswith('PIN_ALREADY_PRESENT'): self.esito = 'The PIN already exists: use Change PIN.'
+            elif l.startswith('BUSY'): self.esito = 'The system is busy: try again shortly.'
+        self.avvia([self.modo], riga)
+        try:
+            s = self.proc.get_stdin_pipe(); s.write_all(('\n'.join(righe) + '\n').encode(), None); s.close(None)
+        except (GLib.Error, AttributeError):
+            pass
+        righe = None
+
+    # ---------- list ----------
+    def aggiorna_elenco(self):
+        try:
+            p = Gio.Subprocess.new(['fprintd-list', UTENTE], Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE)
+        except GLib.Error as e:
+            return self.disegna_elenco(None, str(e.message))
+        p.communicate_utf8_async(None, None, self._elenco_fatto)
+
+    def _elenco_fatto(self, p, res):
+        try: _, out, _ = p.communicate_utf8_finish(res)
+        except GLib.Error as e: return self.disegna_elenco(None, e.message)
+        if 'has no fingers' in out: return self.disegna_elenco([])
+        if not p.get_successful() or 'Error' in out: return self.disegna_elenco(None, out.strip().splitlines()[-1] if out.strip() else 'error')
+        self.disegna_elenco(re.findall(r'#\d+: (\S+)', out))
+
+    def disegna_elenco(self, dita, errore=None):
+        if self.gruppo: self.pag_lista.remove(self.gruppo)
+        self.gruppo = Adw.PreferencesGroup(title='Enrolled fingers',
+                                           description='Every enrolled finger can unlock the phone.')
+        if dita is None:
+            self.gruppo.add(Adw.ActionRow(title='List not available', subtitle=errore or ''))
+            dita = []
+        elif not dita:
+            self.gruppo.add(Adw.ActionRow(title='No fingerprint enrolled'))
+        for d in dita:
+            r = Adw.ActionRow(title=NAMES.get(d, d))
+            r.add_prefix(Gtk.Image(icon_name='auth-fingerprint-symbolic'))
+            b = Gtk.Button(icon_name='user-trash-symbolic', valign=Gtk.Align.CENTER, tooltip_text='Remove',
+                           css_classes=['flat', 'destructive-action'])
+            b.connect('clicked', lambda _b, dd=d: self.chiedi_togli(dd))
+            r.add_suffix(b); self.gruppo.add(r)
+        self.registrate = dita
+        self.pag_lista.add(self.gruppo)
+        # keep the button group below the list
+        self.pag_lista.remove(self.btn_aggiungi.get_ancestor(Adw.PreferencesGroup))
+        g = self.btn_aggiungi.get_ancestor(Adw.PreferencesGroup)
+        self.pag_lista.add(g)
+        self.btn_aggiungi.set_sensitive(len(dita) < len(FINGERS) and bool(self.ha_pin))
+
+    def mostra_lista(self):
+        self.stack.set_visible_child_name('lista')
+
+    # ---------- add ----------
+    def mostra_scelta(self):
+        self.liberi = [d for d in FINGERS if d not in self.registrate]
+        self.combo.set_model(Gtk.StringList.new([NAMES[d] for d in self.liberi]))
+        self.pin_row.set_text('')
+        self.stack.set_visible_child_name('scelta'); self.pin_row.grab_focus()
+
+    def controlla_pin(self):
+        t = self.pin_row.get_text()
+        self.btn_inizia.set_sensitive(t.isdigit() and 4 <= len(t) <= 16)
+
+    def inizia(self):
+        dito = self.liberi[self.combo.get_selected()]
+        self.pin = self.pin_row.get_text(); self.pin_row.set_text('')
+        self.totale = 0; self.esito = None; self.modo = 'add'
+        self.stato('Preparing the sensor…', '', 0)
+        self.avvia(['add', dito], self.riga_aggiungi)
+
+    def riga_aggiungi(self, l):
+        if 'Enter the fingerprint PIN' in l and self.pin:
+            try: self.proc.get_stdin_pipe().write_all((self.pin + '\n').encode(), None)
+            except GLib.Error: pass
+            self.pin = None
+            self.stato('Checking the PIN…', '')
+        elif l.startswith('Preparing'):
+            self.stato('Preparing the sensor…', 'Do not touch the circle yet.')
+        elif 'AUTHORIZATION_NOT_GRANTED' in l or 'PIN_INVALID' in l:
+            self.esito = 'PIN not accepted.'
+        elif 'ENROLLMENT AUTHORIZED' in l:
+            self.stato('Touch the sensor', 'Use the green circle at the bottom. About 20 touches are needed: move your finger a little each time.')
+        elif re.search(r'touch \d+: put your finger', l):
+            self.lbl_titolo.set_label('Touch the sensor')
+        elif l.startswith('Lift your finger'):
+            self.lbl_titolo.set_label('Lift your finger')
+        elif 'REJECTED' in l and l.startswith('CAPTURE'):
+            self.lbl_dettaglio.set_label('Capture failed: touch again.')
+        elif l.startswith('ANALYSIS touch'):
+            m = re.search(r': (-?\d+) .*remaining=(\d+)', l)
+            if not m: return
+            c, manca = int(m.group(1)), int(m.group(2))
+            if c == 1014:
+                self.lbl_dettaglio.set_label('This finger is already enrolled: use another finger.')
+            elif c != 0:
+                self.lbl_dettaglio.set_label('Touch not used: move your finger a little.')
+            else:
+                self.totale = max(self.totale, manca + 1)
+                fatti = self.totale - manca
+                self.barra.set_fraction(fatti / self.totale); self.barra.set_text(f'{fatti} of {self.totale}')
+                self.lbl_dettaglio.set_label('Good. Move your finger a little each time.')
+        elif 'NO_FINGER' in l:
+            self.esito = 'No finger touched in time.'
+        elif 'Sensor busy' in l or 'Sensor already' in l:
+            self.esito = 'The sensor is busy: try again shortly.'
+        elif l.startswith('PIN_MISSING'):
+            self.esito = 'Create the fingerprint PIN first.'
+        elif 'Screen off' in l:
+            self.esito = 'The screen was off.'
+        elif l.startswith('Linking'):
+            self.stato('Linking the finger to unlock…', '', 1)
+        elif l.startswith('DONE'):
+            self.esito = 'ok'
+
+    # ---------- remove ----------
+    def chiedi_togli(self, dito):
+        d = Adw.AlertDialog(heading=f'Remove {NAMES.get(dito, dito).lower()}?',
+                            body='The fingerprint is deleted from the sensor and will no longer unlock the phone.')
+        e = Gtk.PasswordEntry(placeholder_text='Fingerprint PIN', show_peek_icon=True)
+        d.set_extra_child(e)
+        d.add_response('no', 'Cancel'); d.add_response('si', 'Remove')
+        d.set_response_appearance('si', Adw.ResponseAppearance.DESTRUCTIVE)
+        d.set_response_enabled('si', False)
+        def cambia(*_):
+            t = e.get_text(); d.set_response_enabled('si', t.isdigit() and 4 <= len(t) <= 16)
+        e.connect('changed', cambia)
+        def risposta(_d, r):
+            pin = e.get_text(); e.set_text('')
+            if r == 'si': self.togli(dito, pin)
+        d.connect('response', risposta)
+        d.present(self)
+
+    def togli(self, dito, pin):
+        self.esito = None; self.modo = 'remove'
+        self.stato(f'Removing {NAMES.get(dito, dito).lower()}…', 'Checking the PIN…', None)
+        def riga(l):
+            if l.startswith('PIN_REJECTED'): self.esito = 'PIN not accepted: nothing changed.'
+            elif l.startswith('PIN_OK'): self.lbl_dettaglio.set_label('PIN accepted.')
+            elif l.startswith('DONE'): self.esito = 'ok'
+        self.avvia(['remove', dito], riga)
+        try: self.proc.get_stdin_pipe().write_all((pin + '\n').encode(), None)
+        except (GLib.Error, AttributeError): pass
+
+    # ---------- process ----------
+    def stato(self, titolo, dettaglio, frazione=-1):
+        self.lbl_titolo.set_label(titolo); self.lbl_dettaglio.set_label(dettaglio)
+        if frazione is None: self.barra.set_visible(False)
+        elif frazione >= 0:
+            self.barra.set_visible(True); self.barra.set_fraction(frazione)
+            self.barra.set_text('' if frazione == 0 else 'Done')
+        self.btn_avanz.set_label('Cancel'); self.btn_avanz.set_visible(True)
+        self.stack.set_visible_child_name('avanz')
+
+    def avvia(self, args, su_riga):
+        f = Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE
+        try: self.proc = Gio.Subprocess.new(['pkexec', HELPER] + args, f)
+        except GLib.Error as e:
+            return self.fine(f'Cannot start: {e.message}')
+        out = Gio.DataInputStream.new(self.proc.get_stdout_pipe())
+        def leggi(src, res):
+            try: line, _ = src.read_line_finish_utf8(res)
+            except GLib.Error: line = None
+            if line is None:
+                self.proc.wait_async(None, lambda p, r: self._uscito(p, r))
+                return
+            su_riga(line.strip())
+            src.read_line_async(GLib.PRIORITY_DEFAULT, None, leggi)
+        out.read_line_async(GLib.PRIORITY_DEFAULT, None, leggi)
+
+    def _uscito(self, p, r):
+        try: p.wait_finish(r)
+        except GLib.Error: pass
+        rc = p.get_exit_status() if p.get_if_exited() else -1
+        self.chiudi_stdin(); self.proc = None; self.pin = None
+        if self.esito == 'ok':
+            self.toast.add_toast(Adw.Toast(title={'add': 'Fingerprint added and linked to unlock.', 'remove': 'Fingerprint removed.',
+                                                  'pin-create': 'PIN created.', 'pin-change': 'PIN changed.'}.get(self.modo, 'Done.')))
+            if self.modo.startswith('pin-'): self.controlla_esiste()
+            self.aggiorna_elenco(); self.mostra_lista()
+        elif rc in (126, 127):
+            self.aggiorna_elenco(); self.mostra_lista()
+            self.toast.add_toast(Adw.Toast(title='Not authorized: nothing changed.'))
+        elif self.annullato:
+            self.aggiorna_elenco(); self.mostra_lista()
+            self.toast.add_toast(Adw.Toast(title='Cancelled: nothing changed.'))
+        else:
+            self.fine(self.esito or 'Operation failed: nothing changed.')
+        self.annullato = False
+
+    annullato = False
+
+    def fine(self, msg):
+        self.lbl_titolo.set_label('Failed'); self.lbl_dettaglio.set_label(msg)
+        self.barra.set_visible(False); self.btn_avanz.set_label('Back'); self.stack.set_visible_child_name('avanz')
+        self.aggiorna_elenco()
+
+    def premi_avanz(self):
+        if self.proc:
+            self.annullato = True; self.lbl_titolo.set_label('Cancelling…'); self.btn_avanz.set_visible(False)
+            self.chiudi_stdin()
+        else:
+            self.mostra_lista()
+
+    def chiudi_stdin(self):
+        if self.proc and self.proc.get_stdin_pipe():
+            try: self.proc.get_stdin_pipe().close(None)
+            except GLib.Error: pass
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id='local.gkchain.Fingerprints')
+    def do_activate(self):
+        w = self.get_active_window() or Finestra(self)
+        w.present()
+
+
+if __name__ == '__main__':
+    sys.exit(App().run(sys.argv))

@@ -1,0 +1,4 @@
+#%PAM-1.0
+# Fingerprint-only transaction for the Phosh lock screen (the PIN stays on the normal service).
+auth       required    pam_fprintd.so max-tries=3 timeout=85
+account    include     base-account

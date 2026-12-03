@@ -1,0 +1,11 @@
+[Unit]
+Description=OnePlus 6T Goodix fingerprint bridge (socket-activated)
+
+[Socket]
+ListenStream=/run/gk-fp.sock
+SocketMode=0600
+Accept=yes
+MaxConnections=2
+
+[Install]
+WantedBy=sockets.target

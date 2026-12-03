@@ -1,0 +1,49 @@
+#!/usr/bin/python3
+# fingerprints-helper: run through pkexec by the "Fingerprints" app. Acts ONLY for the calling user
+# (PKEXEC_UID = Linux user id = Gatekeeper user id).
+#   list | add <finger> | remove <finger> | pin-exists | pin-create | pin-change
+# PINs arrive on stdin, are forwarded and never stored.
+import os, pwd, signal, subprocess, sys, threading
+FINGERS = ('left-thumb','left-index-finger','left-middle-finger','left-ring-finger','left-little-finger',
+        'right-thumb','right-index-finger','right-middle-finger','right-ring-finger','right-little-finger')
+uid = int(os.environ.get('PKEXEC_UID', '-1'))
+if os.geteuid() != 0 or uid < 0:
+    print('ERROR: must be run through pkexec'); sys.exit(2)
+user = pwd.getpwuid(uid).pw_name
+a = sys.argv[1:]
+ok = bool(a) and ((a[0] in ('list', 'pin-exists', 'pin-create', 'pin-change') and len(a) == 1)
+                  or (a[0] in ('add', 'remove') and len(a) == 2 and a[1] in FINGERS))
+if not ok:
+    print('ERROR: invalid arguments'); sys.exit(2)
+def pin(op, data=b''):
+    r = subprocess.run(['/opt/gk-chain/user-pin.sh', op, str(uid)], input=data, capture_output=True)
+    for l in r.stdout.decode(errors='replace').splitlines():
+        if l.startswith(('PIN_', 'SAVED', 'BUSY', 'ERROR')): print(l, flush=True)
+    return r.returncode
+if a[0].startswith('pin-'):
+    op = a[0][4:]
+    sys.exit(pin(op, sys.stdin.buffer.read(256) if op != 'exists' else b''))
+if a[0] == 'remove' and pin('verify', sys.stdin.buffer.readline()) != 0:
+    sys.exit(3)
+cmd = ['/usr/bin/python3', '-u', '/usr/local/bin/fingerprint-manage', a[0]] + ([a[1], user] if a[0] != 'list' else [])
+p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+                     env=dict(os.environ, GK_UID=str(uid)))
+if a[0] != 'add':
+    p.stdin.close()
+def ferma():
+    if p.poll() is None:
+        print('CANCELLED_BY_APP', flush=True)
+        os.killpg(p.pid, signal.SIGTERM)
+        try: p.wait(15)
+        except subprocess.TimeoutExpired: os.killpg(p.pid, signal.SIGKILL)
+def ascolta():
+    first = True
+    for line in sys.stdin.buffer:
+        if first:
+            try: p.stdin.write(line); p.stdin.flush(); p.stdin.close()
+            except OSError: pass
+            line = b''; first = False
+    ferma()
+if a[0] == 'add':   # list and remove are short: never interrupted halfway
+    threading.Thread(target=ascolta, daemon=True).start()
+sys.exit(p.wait())
