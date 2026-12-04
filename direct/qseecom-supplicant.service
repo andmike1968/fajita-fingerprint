@@ -1,0 +1,15 @@
+[Unit]
+Description=QSEE listeners for trusted apps (qseecom-supplicant by Henry Hiles, replaces Android qseecomd)
+Conflicts=gk-chain.service
+Before=gk-fp.socket fprintd.service
+StartLimitIntervalSec=0
+
+[Service]
+# <root> holds the apps' Android paths (Goodix templates, calibration); <firmware dir> holds gfp9508.*
+ExecStart=/usr/local/bin/qseecom-supplicant /var/lib/gk-chain/goodix-store /opt/gk-chain/enroll/firmware
+ExecStartPost=/bin/sh -c "sleep 2; /opt/gk-chain/direct/kmagreement"
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

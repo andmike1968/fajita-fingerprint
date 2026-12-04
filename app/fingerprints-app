@@ -34,7 +34,7 @@ class Finestra(Adw.ApplicationWindow):
         self.btn_pin = Gtk.Button(label='Fingerprint PIN', css_classes=['pill'])
         self.btn_pin.connect('clicked', lambda *_: self.mostra_pin('change' if self.ha_pin else 'create'))
         bx.append(self.btn_aggiungi); bx.append(self.btn_pin)
-        g.add(bx); self.pag_lista.add(g)
+        g.add(bx); self.pag_lista.add(g); self.g_pulsanti = g
         self.stack.add_named(self.pag_lista, 'lista')
 
         # --- finger choice + PIN ---
@@ -169,9 +169,8 @@ class Finestra(Adw.ApplicationWindow):
         self.registrate = dita
         self.pag_lista.add(self.gruppo)
         # keep the button group below the list
-        self.pag_lista.remove(self.btn_aggiungi.get_ancestor(Adw.PreferencesGroup))
-        g = self.btn_aggiungi.get_ancestor(Adw.PreferencesGroup)
-        self.pag_lista.add(g)
+        self.pag_lista.remove(self.g_pulsanti)
+        self.pag_lista.add(self.g_pulsanti)
         self.btn_aggiungi.set_sensitive(len(dita) < len(FINGERS) and bool(self.ha_pin))
 
     def mostra_lista(self):

@@ -46,4 +46,8 @@ def ascolta():
     ferma()
 if a[0] == 'add':   # list and remove are short: never interrupted halfway
     threading.Thread(target=ascolta, daemon=True).start()
-sys.exit(p.wait())
+rc = p.wait()
+# Exit at once: the stdin reader thread may still be blocked, and a normal interpreter
+# shutdown would abort (SIGABRT) on it.
+sys.stdout.flush()
+os._exit(rc)

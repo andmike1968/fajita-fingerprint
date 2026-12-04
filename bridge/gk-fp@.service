@@ -1,7 +1,6 @@
 [Unit]
 Description=OnePlus 6T Goodix fingerprint bridge: one request
-Requires=gk-chain.service
-After=gk-chain.service
+After=qseecom-supplicant.service
 
 [Service]
 Type=simple

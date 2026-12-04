@@ -19,6 +19,13 @@ This is research code. It is not upstreamable as is and it has only been tested 
   authentication always fails with 1140 (`NOT_MATCH_NOT_LIVE_FINGER`): the anti-spoof check
   rejects the image. With pure green `0x00FF00` (as stock OxygenOS) it works. Enroll and verify
   must use the same colour.
+- **No Android userspace any more.** Since 4 December the stock Android services are no longer
+  used. Following [Henry Hiles](https://git.federated.nexus/Henry-Hiles)' work, his
+  [`qseecom-supplicant`](https://git.federated.nexus/Henry-Hiles/qseecom-supplicant) serves the
+  QSEE listeners (file system, GP file system, RPMB) instead of `qseecomd`, and our programs talk
+  to Keymaster and Gatekeeper inside `keymaster64` directly (HMAC agreement with a single party,
+  Gatekeeper API 4.0 flat protocol). The per-user fingerprint PIN is kept. Tested on our phone:
+  PIN create/verify/change, enrollment, recognition 20/20, lock screen unlock, after a reboot.
 - **Timing.** In our setup the capture is sent only after the circle is really on screen
   (`frame_ready` handshake in the panel driver, which also switches the panel to HBM).
 - **HBM may not be needed.** In a later test the panel driver was not used at all: no FOD
@@ -37,7 +44,8 @@ This is research code. It is not upstreamable as is and it has only been tested 
 | --- | --- | --- |
 | `kernel/` | Patch on top of the `qcom-qseecom-tee` driver series (capture call, panel FOD illumination, glink fix, DTS), plus the `gf_powered` power-window module | GPL-2.0 |
 | `tee-client/` | Programs talking to the TA: verify, enroll, list/remove templates, Gatekeeper token | GPL-2.0 |
-| `gatekeeper/` | Chain that runs the stock Gatekeeper/Keymaster services from the phone's own read-only partitions, and the PIN manager | GPL-2.0 |
+| `direct/` | Direct Keymaster/Gatekeeper client (boot HMAC agreement, PIN manager, enroll auth token) and the `qseecom-supplicant` unit. Protocol from Henry Hiles | GPL-2.0 |
+| `legacy-android-chain/` | Old chain that ran the stock Gatekeeper/Keymaster/qseecomd from the phone's read-only partitions in a chroot. No longer used, kept for reference | GPL-2.0 |
 | `bridge/` | Root socket service `gk-fp` used by libfprint, and the `fingerprint-manage` CLI | GPL-2.0 |
 | `libfprint/` | `fajita` driver for libfprint 1.94.9 | LGPL-2.1-or-later |
 | `overlay/` | Raw Wayland layer-shell client drawing the green circle | GPL-2.0 |
@@ -55,13 +63,15 @@ author: none of this would work without that driver.
 
 - the `gfp9508` trusted application (`.mdt` + `.b0x`);
 - the algorithm parameter blob used by `(1001,0)`;
-- the stock `system_a` / `vendor_a` partitions, mounted read-only by `gatekeeper/start.sh`.
+- `qseecom-supplicant` from [Henry Hiles](https://git.federated.nexus/Henry-Hiles/qseecom-supplicant) (GPL-2.0), built for the phone.
 
 ## Known limitations
 
 - Sensor position and screen size are hard-coded for the OnePlus 6T.
 - All templates live in one sensor group (73); separation per user is done by fprintd only.
-- The Gatekeeper chain is complex and fragile; the PIN is separate from the Linux password.
+- The fingerprint PIN is separate from the Linux password (by choice: one PIN per Linux user).
 - Install paths (`/opt/gk-chain`, `/usr/local/...`) are those of our test setup.
+
+Thanks to Henry Hiles for the direct Keymaster/Gatekeeper protocol and `qseecom-supplicant`.
 
 Built with help from [Claude Code](https://claude.ai/claude-code) (Anthropic).

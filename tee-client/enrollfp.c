@@ -73,10 +73,9 @@ static int ok_count,fail_count;
 static long one_touch(const char*phase,int n,int pre_init,int post_algo){printf("\n[%s] touch %d: put your finger on the GREEN CIRCLE and hold it still.\n",phase,n);
  if(!wait_touch(45)){printf("[%s] touch %d: no finger within 45 s\n",phase,n);return -9999;}
  if(pre_init){long r=cmd(1002,2,240);printf("BEFORE: SZ_INIT %ld\n",r);}
- pthread_t t;vis_rc=1;pthread_create(&t,0,vis,0);int lit=0;long t0=ms();while(ms()-t0<300){if(frame_state()=='1'){lit=1;break;}usleep(1000);}
- int fr=-99,ack=-99;long cap=-9999,c0=0,c1=0;
- if(lit){fr=0;{ack=frame_write("circle");if(!ack){c0=ms();cap=capture();c1=ms();}}}
- frame_write("finish");pthread_join(t,0);
+ /* No panel HBM: the green circle is already on screen at normal maximum backlight (set by the script). */
+ int lit=1,fr=0,ack=0;vis_rc=0;long cap=-9999,c0=0,c1=0;
+ c0=ms();cap=capture();c1=ms();
  printf("CAPTURE %s touch %d: %s  (lighting=%d flip=%d ack=%d window=%d code=%ld duration=%ld ms)\n",phase,n,cap==0?"OK":"REJECTED",lit,fr,ack,vis_rc,cap,c1-c0);
  if(cap==0)ok_count++;else fail_count++;
  {long q=cmd(1002,5,32);printf("AFTER: SIGNAL_TYPE code=%ld type=0x%x reset=%d\n",q,g32(28),last_reset);}
@@ -91,7 +90,7 @@ int main(void){setvbuf(stdout,0,_IONBF,0);int rc=1;int dr=0;if(dr){printf("ERROR
  memcpy(tm,"gfp9508",8);memcpy(nm,"gfp9508",8);if(opens(fd,tid,9,&ls)){puts("GF_LOAD_FAILED");rc=13;goto restore;}if(opens(pfd,nid,9,&sess)){puts("GF_OPEN_FAILED");closes(fd,ls);rc=14;goto restore;}
  long c=cmd(1002,0,28);if(c==0x457){int h=open("/sys/bus/platform/devices/gf-electric/retry",O_WRONLY);if(h>=0){if(write(h,"pre-detect-retry",16)<0){}close(h);}c=cmd(1002,0,28);}
  printf("PREDETECT %ld\n",c);if(c)goto out;c=cmd(1002,1,44);printf("IDENTIFY %ld\n",c);if(c)goto out;c=cmd(1002,2,240);printf("SZ_INIT %ld\n",c);if(c)goto out;c=cmd(1003,7,632);printf("VERSION %ld\n",c);
- {unsigned len=0x3f79d0,n=0x27a47c;memset(pm,0,len);memset(hm,0,HDR);p32(4,1001);p32(8,0);p32(36,n);pm[len-4]=1;int h=open("/gfparams.bin",O_RDONLY);unsigned used=0;while(h>=0&&used<n){long r=read(h,pm+40,n-used);if(r<=0)break;used+=r;}if(h>=0)close(h);
+ {unsigned len=0x3f79d0,n=0x27a47c;memset(pm,0,len);memset(hm,0,HDR);p32(4,1001);p32(8,0);p32(36,n);pm[len-4]=1;int h=open("/opt/gk-chain/enroll/params.bin",O_RDONLY);unsigned used=0;while(h>=0&&used<n){long r=read(h,pm+40,n-used);if(r<=0)break;used+=r;}if(h>=0)close(h);
   if(used!=n){puts("PARAMS_READ_FAIL");goto out;}c=invoke(len,len);printf("ALGO %ld\n",c);if(c)goto out;}
  {memset(pm,0,288);memset(hm,0,HDR);p32(4,1000);p32(8,0);pm[28]=73;const char pth[]="/data/vendor/diag6t";memcpy(pm+32,pth,sizeof pth);c=invoke(288,288);printf("GROUP %ld\n",c);if(c)goto out;}
  c=handoff();printf("KEYMASTER_KEY %ld\n",c);if(c)goto out;
