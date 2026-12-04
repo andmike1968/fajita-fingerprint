@@ -1,7 +1,7 @@
 [Unit]
 Description=QSEE listeners for trusted apps (qseecom-supplicant by Henry Hiles, replaces Android qseecomd)
 Conflicts=gk-chain.service
-Before=gk-fp.socket fprintd.service
+Before=fprintd.service
 StartLimitIntervalSec=0
 
 [Service]
